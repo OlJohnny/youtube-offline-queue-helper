@@ -1,0 +1,931 @@
+(() => {
+  'use strict';
+
+  // YouTube renames even exported functions between builds. Identify operations
+  // by their storage schema and call relationships, without running candidates.
+  const source = fn => Function.prototype.toString.call(fn);
+  const compact = code =>
+    code
+      .replace(/\s+/g, '')
+      .replaceAll("'", '"')
+      .replace(/,(?=[\])])/g, '');
+  const players = new WeakMap();
+
+  function discover(raw) {
+    const functions = [];
+    for (const key of Object.keys(raw)) {
+      const fn = Object.getOwnPropertyDescriptor(raw, key)?.value;
+      if (typeof fn !== 'function' || fn.length > 3) continue;
+      const code = source(fn);
+      if (
+        code.length > 3000 ||
+        !/EntityStore|entityType|yt-player-lv|readonly|\|\||encodeURIComponent/.test(code)
+      )
+        continue;
+      functions.push({ key, fn, code: compact(code) });
+    }
+    function unique(test) {
+      const matches = functions.filter(({ code, fn }) => test(code, fn));
+      if (matches.length === 1) return matches[0];
+    }
+    const readMany = unique(s =>
+      s.includes('.objectStore("EntityStore").index("entityType").getAll(')
+    );
+    const read = unique(
+      s =>
+        s.includes('.objectStore("EntityStore").get(') &&
+        s.includes('.entityType') &&
+        !s.includes('.put(')
+    );
+    const write = unique(
+      s =>
+        s.includes('.objectStore("EntityStore").put(') &&
+        s.includes('entityType:') &&
+        s.includes('.entityMetadata')
+    );
+    const encode = unique(s => s.includes('entityType:') && s.includes('encodeURIComponent('));
+    const decode = unique(
+      s => s.includes('decodeURIComponent(') && s.includes('entityType:') && s.includes('entityId:')
+    );
+    const media = unique(s => s.includes('.get("yt-player-lv")') && s.includes('JSON.parse('));
+
+    // The persistent store is a memoized zero-argument factory. Require a
+    // unique match alongside the entity APIs. Never probe arbitrary getters.
+    const factory = unique(
+      (s, fn) => !fn.length && /\{([\w$]+)\|\|\(\1=[\w$]+\(\)\);return\1;?\}$/.test(s)
+    );
+    const reader = operation =>
+      operation &&
+      unique(s => s.includes('mode:"readonly"') && s.includes('.' + operation.key + '('));
+    const single = reader(read);
+    const list = reader(readMany);
+    // Both public read wrappers also identify the transaction function when
+    // the implementation of the transaction itself changes.
+    const via = entry => entry?.code.match(/\.([\w$]+)\([\w$]+,\{mode:"readonly"/)?.[1];
+    const common = via(single);
+    const transaction =
+      unique(
+        s =>
+          s.includes('"EntityStore"') &&
+          s.includes('"EntityAssociationStore"') &&
+          s.includes('.postMessage(')
+      ) ||
+      (common && common === via(list) && typeof raw[common] === 'function'
+        ? { key: common, fn: raw[common] }
+        : undefined);
+    // IndexedDB callbacks need YouTube's synchronous promise implementation.
+    const group = [readMany, write]
+      .map(entry => entry?.code.match(/\.([\w$]+)\.all\(/)?.[1])
+      .find(key => key && typeof raw[key]?.all === 'function');
+    const bind = entry => entry?.fn.bind(raw);
+    return {
+      raw,
+      transaction,
+      write,
+      factory,
+      list,
+      single: bind(single),
+      read: bind(read),
+      readMany: bind(readMany),
+      writeRow: bind(write),
+      transact: bind(transaction),
+      encode: bind(encode),
+      decode: bind(decode),
+      media: bind(media),
+      all: group ? items => raw[group].all(items) : items => Promise.all(items),
+      readKey: read?.key,
+      readFn: read?.fn,
+      group,
+    };
+  }
+
+  // A bound callback hides its source. Learn which offline listener performs
+  // a full transfer scan on metadata-only updates. Always pass the first one.
+  function filterIdleScans(api) {
+    const { raw, factory, list } = api;
+    const observed = new WeakSet();
+    let active;
+    function observeStore(db) {
+      if (!db || observed.has(db) || typeof db.observe !== 'function') return;
+      const observe = db.observe;
+      db.observe = function (fn) {
+        if (
+          !fn?.name?.startsWith('bound ') ||
+          !/\/s\/player\/[^\s)]+\/offline\.js(?:\?[^)\s]*)?:\d+/.test(new Error().stack)
+        )
+          return observe.apply(this, arguments);
+        const listener = { db, scans: false };
+        return observe.call(this, changes => {
+          const keys = Object.keys(changes || {});
+          if (!keys.length || !keys.every(k => METADATA_ONLY.has(k))) return fn(changes);
+          if (listener.scans) return;
+          const previous = active;
+          active = listener;
+          try {
+            return fn(changes);
+          } finally {
+            active = previous;
+          }
+        });
+      };
+      observed.add(db);
+    }
+    raw[list.key] = function (db, type, ids) {
+      const result = list.fn.apply(this, arguments);
+      if (active && active.db === db && type === 'transfer' && ids == null) active.scans = true;
+      return result;
+    };
+    if (!factory) return observeStore;
+    let seen;
+    raw[factory.key] = function () {
+      const result = factory.fn.apply(this, arguments);
+      if (result !== seen && typeof result?.then === 'function') {
+        seen = result;
+        result.then(observeStore).catch(() => {});
+      }
+      return result;
+    };
+  }
+
+  // Match the transaction parameter, the actual read/write export and the
+  // entity sequence. Local names, whitespace and arrow syntax can change.
+  function operationFor(api, mode, text) {
+    const code = compact(text);
+    const head = code.match(/^(?:function[\w$]*\(([\w$]+)\)|\(?([\w$]+)\)?=>)/);
+    if (!head) return;
+    const tx = head[1] || head[2];
+    const body = code.slice(head[0].length);
+    const method = mode === 'readonly' ? api.readKey : api.write.key;
+    const calls = [
+      ...body.matchAll(/([\w$]+)\.([\w$]+)\(([\w$]+),([\w$]+),("[\w$]+"|[\w$]+)\)/g),
+    ].filter(match => match[2] === method);
+    if (!calls.length || calls.some(call => call[1] !== calls[0][1] || call[3] !== tx)) return;
+    const prefix = calls[0][1] + '.';
+    if (calls.length === 2 && calls[1][5] === '"downloadStatusEntity"') {
+      const expression = prefix + api.group + '.all([' + calls[0][0] + ',' + calls[1][0] + '])';
+      if (
+        body === expression ||
+        body === '{return' + expression + '}' ||
+        body === '{return' + expression + ';}'
+      )
+        return mode === 'readonly' ? 'read' : 'status';
+    }
+    if (mode !== 'readwrite' || calls.length < 3) return;
+    const types = calls.map(call => call[5]);
+    if (
+      types[0] === '"ytMainChannelEntity"' &&
+      types[1] === '"mainVideoDownloadStateEntity"' &&
+      types[2] === '"mainVideoEntity"' &&
+      (types.includes('"downloadStatusEntity"') ||
+        types.includes('"videoPlaybackPositionEntity"')) &&
+      body.includes(prefix + api.group + '.all(')
+    )
+      return 'refresh';
+  }
+
+  const METADATA_TYPE = 'mainVideoDownloadStateEntity';
+  const STATUS_TYPE = 'downloadStatusEntity';
+  const ACTION_TYPE = 'offlineOrchestrationActionWrapperEntity';
+  const POSITION_TYPE = 'videoPlaybackPositionEntity';
+  const REFRESH_TYPES = new Set([
+    'ytMainChannelEntity',
+    METADATA_TYPE,
+    'mainVideoEntity',
+    POSITION_TYPE,
+    STATUS_TYPE,
+  ]);
+  const PENDING = 'DOWNLOAD_STATE_PENDING_DOWNLOAD';
+  const COMPLETE = 'DOWNLOAD_STATE_COMPLETE';
+  const USER_DELETED = 'DOWNLOAD_STATE_USER_DELETED';
+  const isComplete = transfer =>
+    transfer?.transferState === 'TRANSFER_STATE_COMPLETE' && !!transfer.cotn;
+  const isVideoId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id);
+  const hasTimestamp = n => Number.isSafeInteger(Number(n)) && Number(n) > 0;
+
+  function downloadTime(metadata, transfer) {
+    if (hasTimestamp(metadata.addedTimestampMillis)) return metadata.addedTimestampMillis;
+    return hasTimestamp(transfer?.enqueuedTimestampMs) ? String(transfer.enqueuedTimestampMs) : '0';
+  }
+
+  const METADATA_ONLY = new Set([
+    METADATA_TYPE,
+    STATUS_TYPE,
+    POSITION_TYPE,
+    'offlineVideoStreams',
+    'ytMainChannelEntity',
+    'mainVideoEntity',
+  ]);
+
+  function readDownload(api, tx, id, includeTransfer = true) {
+    const types = [METADATA_TYPE, STATUS_TYPE];
+    if (includeTransfer) types.push('transfer');
+    return api.all(types.map(type => api.read(tx, api.encode(id, type), type)));
+  }
+
+  function repairRecord(api, tx, candidate, media) {
+    const id = api.decode(candidate.key).entityId;
+    if (!isVideoId(id) || candidate.key !== api.encode(id, METADATA_TYPE)) return;
+    return readDownload(api, tx, id).then(([metadata, record, transfer]) => {
+      if (
+        !metadata ||
+        !record ||
+        record.key !== api.encode(id, STATUS_TYPE) ||
+        metadata[STATUS_TYPE]?.key !== record.key ||
+        metadata[STATUS_TYPE].downloadState !== record.downloadState ||
+        ![PENDING, COMPLETE].includes(record.downloadState) ||
+        !isComplete(transfer) ||
+        (media && media[id] !== 1)
+      )
+        return;
+      const fixStatus = record.downloadState === PENDING && media?.[id] === 1;
+      const time = downloadTime(metadata, transfer);
+      if (!fixStatus && time === metadata.addedTimestampMillis) return;
+      const next = fixStatus ? { ...record, downloadState: COMPLETE } : record;
+      const writes = [
+        api.writeRow(
+          tx,
+          { ...metadata, addedTimestampMillis: time, [STATUS_TYPE]: next },
+          METADATA_TYPE
+        ),
+      ];
+      if (fixStatus) writes.push(api.writeRow(tx, next, STATUS_TYPE));
+      return api.all(writes);
+    });
+  }
+
+  // Only repair a demonstrably stale pair. Never infer that a missing status
+  // means complete, and never write transfer, policy, or media records.
+  function repair(api, db) {
+    return api.listRows(db, METADATA_TYPE).then(rows => {
+      const candidates = rows.filter(
+        metadata =>
+          !hasTimestamp(metadata.addedTimestampMillis) ||
+          metadata[STATUS_TYPE]?.downloadState === PENDING
+      );
+      if (!candidates.length || location.pathname !== '/feed/downloads') return;
+      return api.transact(db, { mode: 'readwrite' }, tx =>
+        api.readMany(tx, ACTION_TYPE).then(actions => {
+          if (!Array.isArray(actions) || actions.length) return;
+          const media = api.media?.();
+          return api.all(candidates.map(candidate => repairRecord(api, tx, candidate, media)));
+        })
+      );
+    });
+  }
+
+  function refreshPlan(api, tx, operation, id) {
+    return api
+      .all([
+        readDownload(api, tx, id),
+        api.read(tx, api.encode(id, ACTION_TYPE), ACTION_TYPE),
+        api.read(tx, api.encode(id, POSITION_TYPE), POSITION_TYPE),
+      ])
+      .then(([[metadata, record, transfer], task, saved]) => {
+        const action = task?.actionProto;
+        const videoAction = action?.entityKey === api.encode(id, 'mainVideoEntity');
+        if (videoAction && action.actionType === 'OFFLINE_ORCHESTRATION_ACTION_TYPE_ADD') return;
+        const refreshing =
+          videoAction && action.actionType === 'OFFLINE_ORCHESTRATION_ACTION_TYPE_REFRESH';
+        if (refreshing && (!metadata || !record)) return { skip: true };
+        const entity = operation.metadata;
+        if (!metadata || !record || !entity) return;
+        if (
+          hasTimestamp(metadata.addedTimestampMillis) &&
+          metadata.addedTimestampMillis !== entity.addedTimestampMillis
+        )
+          return refreshing ? { skip: true } : undefined;
+        if (record.downloadState === USER_DELETED) return { skip: true };
+        if (entity[STATUS_TYPE]?.downloadState !== PENDING) return { saved };
+        const updated =
+          record.downloadState === PENDING && isComplete(transfer) && api.media?.()?.[id] === 1
+            ? { ...record, downloadState: COMPLETE }
+            : record;
+        const time = downloadTime(metadata, transfer);
+        return {
+          metadata: { ...entity, addedTimestampMillis: time, [STATUS_TYPE]: updated },
+          record: updated,
+          saved,
+        };
+      });
+  }
+
+  function protectWrites(api) {
+    const before = new WeakMap(),
+      transactions = new WeakMap();
+    const patterns = new Map();
+    const { raw, transaction, write: writer } = api;
+    const transact = transaction.fn,
+      write = writer.fn;
+    raw[transaction.key] = function (db, options, callback) {
+      const mode = options?.mode;
+      if (typeof callback !== 'function' || (mode !== 'readonly' && mode !== 'readwrite'))
+        return transact.apply(this, arguments);
+      const code = source(callback);
+      if (!code.includes(STATUS_TYPE) && !code.includes(POSITION_TYPE))
+        return transact.apply(this, arguments);
+      const key = mode + code;
+      if (!patterns.has(key)) {
+        if (patterns.size >= 64) patterns.clear();
+        patterns.set(key, operationFor(api, mode, code));
+      }
+      const kind = patterns.get(key);
+      if (!kind) return transact.apply(this, arguments);
+      if (kind === 'read') {
+        return transact.apply(this, arguments).then(pair => {
+          if (pair?.[0]?.key) before.set(pair[0], pair[1]?.downloadState);
+          return pair;
+        });
+      }
+      return transact.call(this, db, options, tx => {
+        transactions.set(tx, { refresh: kind === 'refresh' });
+        return callback(tx);
+      });
+    };
+    raw[writer.key] = function (tx, entity, type) {
+      const operation = transactions.get(tx);
+      if (!operation) return write.apply(this, arguments);
+      if (operation.refresh) {
+        if (type === 'ytMainChannelEntity') {
+          const id = api.decode(entity.id).entityId;
+          if (!isVideoId(id) || entity.id !== api.encode(id, type))
+            return write.apply(this, arguments);
+          operation.id = id;
+          operation.plan = refreshPlan(api, tx, operation, id);
+        }
+        if (
+          !operation.plan ||
+          !REFRESH_TYPES.has(type) ||
+          (entity.key || entity.id) !== api.encode(operation.id, type)
+        )
+          return write.apply(this, arguments);
+        if (type === METADATA_TYPE) operation.metadata = entity;
+        return operation.plan.then(plan => {
+          if (
+            plan?.skip ||
+            (type === POSITION_TYPE && plan?.saved && entity.lastPlaybackPositionSeconds === '0')
+          )
+            return entity.key || entity.id;
+          const value =
+            type === METADATA_TYPE
+              ? plan?.metadata
+              : type === STATUS_TYPE
+                ? plan?.record
+                : undefined;
+          return write.call(this, tx, value || entity, type);
+        });
+      }
+      if (type !== METADATA_TYPE && type !== STATUS_TYPE) return write.apply(this, arguments);
+      if (type === METADATA_TYPE && entity?.[STATUS_TYPE]?.key && before.has(entity)) {
+        const id = api.decode(entity.key).entityId;
+        if (
+          isVideoId(id) &&
+          entity.key === api.encode(id, METADATA_TYPE) &&
+          entity[STATUS_TYPE].key === api.encode(id, STATUS_TYPE)
+        ) {
+          operation.key = entity[STATUS_TYPE].key;
+          operation.plan = readDownload(api, tx, id, false).then(([metadata, record]) => {
+            const next = entity[STATUS_TYPE];
+            // A removal or Undo may have won the race since the separate read.
+            const old = before.get(entity);
+            if (
+              !metadata ||
+              metadata.addedTimestampMillis !== entity.addedTimestampMillis ||
+              (old !== record?.downloadState &&
+                next.downloadState !== USER_DELETED &&
+                (old === USER_DELETED || record?.downloadState === USER_DELETED || !record))
+            )
+              return { skip: true };
+            return { metadata: { ...metadata, [STATUS_TYPE]: next }, record: next };
+          });
+        }
+      }
+      if (!operation.plan || (type === STATUS_TYPE && entity.key !== operation.key))
+        return write.apply(this, arguments);
+      return operation.plan.then(plan => {
+        if (plan?.skip) return entity.key;
+        return write.call(
+          this,
+          tx,
+          plan ? (type === METADATA_TYPE ? plan.metadata : plan.record) : entity,
+          type
+        );
+      });
+    };
+  }
+
+  function resolvePlayer() {
+    const raw = window._yt_player;
+    if (!raw || typeof raw !== 'object') return;
+    if (players.has(raw)) return players.get(raw);
+    const api = discover(raw);
+    // A script can fire while base.js is still initializing.
+    if (!api.transaction && !api.single && !api.list) return;
+    players.set(raw, api);
+    const readable = api.read && api.encode && api.decode;
+    const writable = entry => entry && Object.getOwnPropertyDescriptor(raw, entry.key)?.writable;
+    const observeStore =
+      writable(api.list) && (!api.factory || writable(api.factory))
+        ? filterIdleScans(api)
+        : undefined;
+    if (readable && writable(api.transaction) && writable(api.write) && api.group) {
+      protectWrites(api);
+      api.writeHook = raw[api.write.key];
+    }
+    if (readable && (api.transaction || api.single)) {
+      if (api.factory) {
+        api.getStore = () => raw[api.factory.key]();
+      } else if (writable(api.transaction)) {
+        // If the factory changed, learn the store from a normal YouTube call.
+        const key = api.transaction.key;
+        const transact = raw[key];
+        raw[key] = function (db) {
+          if (typeof db?.observe === 'function' && api.db !== db) {
+            api.db = db;
+            api.getStore = () => Promise.resolve(api.db);
+            observeStore?.(db);
+            queueMicrotask(install);
+          }
+          return transact.apply(this, arguments);
+        };
+      }
+      if (api.list) api.listRows = (db, type) => raw[api.list.key](db, type);
+      else if (api.readMany && api.transaction)
+        api.listRows = (db, type) =>
+          api.transact(db, { mode: 'readonly' }, tx => api.readMany(tx, type));
+    }
+    if (api.writeHook) api.transactionHook = raw[api.transaction.key];
+    if (api.list && raw[api.list.key] !== api.list.fn) api.scanHook = raw[api.list.key];
+    return api;
+  }
+
+  const canRepair = api =>
+    !!(api?.getStore && api.transaction && api.write && api.group && api.readMany && api.listRows);
+  const canRead = api => !!api?.getStore && api.raw[api.readKey] === api.readFn;
+  const canPlay = (api, player) =>
+    !!api?.media && typeof player?.loadVideoByPlayerVars === 'function';
+
+  // Report enabled fixes without opening the store or inspecting a video.
+  document.addEventListener('oqh-query', () => {
+    const api = players.get(window._yt_player);
+    const player = getPlayer();
+    const writes =
+      !!api?.writeHook &&
+      api.raw[api.write.key] === api.writeHook &&
+      api.raw[api.transaction.key] === api.transactionHook;
+    const retry =
+      typeof player?.queueOfflineAction === 'function' &&
+      ((canRead(api) && api.listRows) || typeof player.updateDownloadState === 'function');
+    const repair = writes || canRepair(api);
+    const fixes = {
+      deletion: writes || retry,
+      playback: canRead(api) && canPlay(api, player),
+      resume: writes,
+      cpu: !!api?.scanHook && api.raw[api.list.key] === api.scanHook && !!(api.factory || api.db),
+      pending: repair && !!api.media,
+      order: repair,
+    };
+    document.dispatchEvent(new CustomEvent('oqh-status', { detail: JSON.stringify(fixes) }));
+  });
+
+  let checked;
+  function install() {
+    const api = resolvePlayer();
+    if (
+      !canRepair(api) ||
+      checked === api ||
+      location.pathname !== '/feed/downloads' ||
+      document.readyState !== 'complete'
+    )
+      return;
+    checked = api;
+    window.requestIdleCallback(() => {
+      if (location.pathname !== '/feed/downloads' || window._yt_player !== api.raw) {
+        checked = undefined;
+        return;
+      }
+      api
+        .getStore()
+        .then(db => db && repair(api, db))
+        .catch(() => {});
+    });
+  }
+  document.addEventListener(
+    'load',
+    event => {
+      if (
+        event.target?.tagName === 'SCRIPT' &&
+        /\/s\/player\/.*\/(?:base|offline)\.js(?:[?#]|$)/.test(event.target.src)
+      )
+        install();
+    },
+    true
+  );
+  window.addEventListener('load', install);
+  document.addEventListener('yt-navigate-finish', install);
+
+  const UNDO_DELAY_MS = 20_000;
+  const STARTUP_TIMEOUT_MS = 15_000;
+  const TRANSFER_COMPLETE = 'TRANSFER_STATE_COMPLETE';
+  const getPlayer = () => document.getElementById('movie_player');
+
+  async function connect() {
+    const api = resolvePlayer();
+    if (!canRead(api)) return;
+    const db = await api.getStore();
+    if (!db || window._yt_player !== api.raw) return;
+    function key(id, type) {
+      const encoded = api.encode(id, type);
+      const decoded = api.decode(encoded);
+      if (decoded.entityId !== id || decoded.entityType !== type) throw Error('Unknown key');
+      return encoded;
+    }
+    function read(id, ...types) {
+      if (!api.transaction)
+        return Promise.all(types.map(type => api.single(db, key(id, type), type)));
+      return api.transact(db, { mode: 'readonly' }, tx =>
+        api.all(types.map(type => api.read(tx, key(id, type), type)))
+      );
+    }
+    return { api, db, key, read };
+  }
+
+  function watchId() {
+    if (location.pathname !== '/watch') return;
+    const id = new URL(location.href).searchParams.get('v');
+    if (isVideoId(id)) return id;
+  }
+
+  let session;
+  function reset() {
+    session?.unsubscribe?.();
+    session?.clearFallback?.();
+    session = undefined;
+  }
+
+  function isCurrentVideo(state) {
+    const { player, video } = state;
+    return (
+      session === state &&
+      watchId() === state.id &&
+      player === getPlayer() &&
+      player.querySelector('video') === video &&
+      !video.paused &&
+      !video.ended &&
+      !player.classList.contains('ad-showing') &&
+      player.getVideoData()?.video_id === state.id
+    );
+  }
+
+  // Restore the original playable response once if the local startup fails.
+  // Never retry on a navigation, a user pause, or an already-offline page.
+  function switchSource(state, response, original) {
+    const { player, video, id } = state;
+    const start = video.currentTime;
+    const rate = player.getPlaybackRate();
+    if (!Number.isFinite(start) || start < 0) return;
+    const args = raw_player_response => ({
+      raw_player_response,
+      video_id: id,
+      start: String(start),
+    });
+    state.switched = true;
+    state.unsubscribe?.();
+    const clear = () => {
+      clearTimeout(timer);
+      video.removeEventListener('playing', started);
+      player.removeEventListener('onError', failed);
+      state.clearFallback = null;
+    };
+    const started = () => {
+      if (!player.getPlayerResponse()?.cotn) return;
+      clear();
+      if (isCurrentVideo(state) && rate > 0 && player.getPlaybackRate() !== rate)
+        player.setPlaybackRate(rate);
+    };
+    const failed = () => {
+      if (!state.clearFallback) return;
+      clear();
+      if (
+        navigator.onLine &&
+        session === state &&
+        watchId() === id &&
+        player === getPlayer() &&
+        player.getPlayerResponse()?.cotn === response.cotn &&
+        !video.paused
+      )
+        player.loadVideoByPlayerVars(args(original));
+    };
+    const timer = setTimeout(clear, STARTUP_TIMEOUT_MS);
+    state.clearFallback = clear;
+    video.addEventListener('playing', started);
+    player.addEventListener('onError', failed);
+    player.loadVideoByPlayerVars(args(response));
+  }
+
+  async function checkPlayback(state) {
+    if (session !== state || state.switched || state.checked) return;
+    if (state.busy) {
+      state.changed = true;
+      return;
+    }
+    state.busy = true;
+    try {
+      const store = (state.store ||= await connect());
+      if (!store || session !== state) return;
+      const { api, db, read, key } = store;
+      const id = state.id;
+      if (!canPlay(api, state.player)) return;
+      if (!state.unsubscribe && typeof db.observe === 'function') {
+        const transfer = key(id, 'transfer');
+        const status = key(id, 'downloadStatusEntity');
+        const policy = key(id, 'offlineVideoPolicy');
+        const data = key(id, 'playbackData');
+        // Observe just this video's metadata. No stream progress, timer or grid scan.
+        state.unsubscribe = db.observe(changes => {
+          if (
+            changes.transfer?.has(transfer) ||
+            changes.downloadStatusEntity?.has(status) ||
+            changes.offlineVideoPolicy?.has(policy) ||
+            changes.playbackData?.has(data)
+          ) {
+            state.checked = false;
+            if (isCurrentVideo(state)) void checkPlayback(state);
+          }
+        });
+      }
+      const [transfer] = await read(id, 'transfer');
+      if (transfer?.transferState !== TRANSFER_COMPLETE || !transfer.cotn) {
+        state.checked = true;
+        return;
+      }
+      const [status, policy, data, current] = await read(
+        id,
+        'downloadStatusEntity',
+        'offlineVideoPolicy',
+        'playbackData',
+        'transfer'
+      );
+      if (
+        session !== state ||
+        state.changed ||
+        (await api.getStore()) !== db ||
+        window._yt_player !== api.raw ||
+        !isCurrentVideo(state)
+      )
+        return;
+      if (
+        current?.transferState !== TRANSFER_COMPLETE ||
+        current.cotn !== transfer.cotn ||
+        status?.downloadState === USER_DELETED ||
+        policy?.action !== 'OFFLINE_VIDEO_POLICY_ACTION_OK' ||
+        !(Number(policy.expirationTimestamp) > Date.now() / 1000) ||
+        !data?.playerResponseJson ||
+        api.media?.()?.[id] !== 1
+      )
+        return;
+      const original = state.player.getPlayerResponse();
+      if (
+        !original ||
+        original.cotn ||
+        original.videoDetails?.videoId !== id ||
+        original.playabilityStatus?.status !== 'OK' ||
+        original.videoDetails.isLive
+      )
+        return;
+      const saved = JSON.parse(data.playerResponseJson);
+      if (saved?.videoDetails?.videoId !== id || saved.playabilityStatus?.status !== 'OK') return;
+      // Keep the live playhead rather than an older saved position.
+      saved.cotn = current.cotn;
+      switchSource(state, saved, original);
+    } catch {
+      // Leave normal playback alone on unsupported APIs or unavailable storage.
+    } finally {
+      state.busy = false;
+      if (state.changed && session === state) {
+        state.changed = false;
+        state.checked = false;
+        void checkPlayback(state);
+      }
+    }
+  }
+
+  function onPlaybackEvent(event) {
+    const id = watchId();
+    const player = getPlayer();
+    const video = player?.querySelector('video');
+    if (
+      session &&
+      (session.id !== id ||
+        session.player !== player ||
+        session.video !== video ||
+        (session.store && session.store.api.raw !== window._yt_player))
+    )
+      reset();
+    if (!id || !video || (event.target?.tagName === 'VIDEO' && event.target !== video)) return;
+    if (session?.switched || session?.checked || session?.busy) return;
+    if (
+      video.paused ||
+      video.ended ||
+      player.classList.contains('ad-showing') ||
+      player.getVideoData?.()?.video_id !== id ||
+      player.getPlayerResponse?.()?.cotn
+    )
+      return;
+    session ||= { id, player, video };
+    void checkPlayback(session);
+  }
+  for (const name of ['yt-navigate-finish', 'loadedmetadata', 'playing', 'waiting'])
+    document.addEventListener(name, onPlaybackEvent, true);
+  window.addEventListener('pageshow', onPlaybackEvent);
+  window.addEventListener('offline', onPlaybackEvent);
+
+  const removals = new Map();
+  let removalTimer;
+  let removing = false;
+  let monitor;
+
+  // The desktop app sends the player an entity key with the video ID in
+  // field 2. Read only that field when the player's key helpers are missing.
+  function videoFromKey(key) {
+    try {
+      const bytes = atob(decodeURIComponent(key).replaceAll('-', '+').replaceAll('_', '/'));
+      if (bytes.charCodeAt(0) === 18 && bytes.charCodeAt(1) === 11) return bytes.slice(2, 13);
+    } catch {
+      // Unknown key format. A menu click alone never confirms deletion.
+    }
+  }
+
+  // Independent of _yt_player. Observe the page's own deletion and Undo
+  // requests only while a removal is pending, without changing their results.
+  function watchRemovals(player) {
+    if (monitor?.player === player) return monitor;
+    monitor?.restore();
+    const update = player?.updateDownloadState;
+    const queue = player?.queueOfflineAction;
+    if (typeof update !== 'function' || typeof queue !== 'function') return;
+    function onUpdate(key, state) {
+      const entry = removals.get(videoFromKey(key));
+      if (entry && state !== USER_DELETED) entry.cancelled = true;
+      const result = update.apply(this, arguments);
+      if (entry && state === USER_DELETED && typeof result?.then === 'function')
+        result.then(
+          () => {
+            entry.confirmed = true;
+          },
+          () => {
+            entry.cancelled = true;
+          }
+        );
+      return result;
+    }
+    function onQueue(id, type, action) {
+      if (id === '!*$_ALL_ENTITIES_!*$') {
+        for (const entry of removals.values()) entry.cancelled = true;
+      } else {
+        const entry = removals.get(id);
+        if (
+          entry &&
+          type === 'mainVideoEntity' &&
+          action !== 'OFFLINE_ORCHESTRATION_ACTION_TYPE_REFRESH'
+        )
+          entry.cancelled = true;
+      }
+      return queue.apply(this, arguments);
+    }
+    function restore() {
+      if (player.updateDownloadState === onUpdate) player.updateDownloadState = update;
+      if (player.queueOfflineAction === onQueue) player.queueOfflineAction = queue;
+      monitor = undefined;
+    }
+    try {
+      player.updateDownloadState = onUpdate;
+      player.queueOfflineAction = onQueue;
+      monitor = { player, restore, onUpdate, onQueue };
+      return monitor;
+    } catch {
+      restore();
+    }
+  }
+
+  function scheduleRemoval() {
+    clearTimeout(removalTimer);
+    if (!removals.size) return monitor?.restore();
+    if (removing) return;
+    const latest = Math.max(...Array.from(removals.values(), x => x.after));
+    removalTimer = setTimeout(finishRemovals, Math.max(0, latest - Date.now()));
+  }
+
+  document.addEventListener(
+    'click',
+    event => {
+      if (!event.isTrusted || location.pathname !== '/feed/downloads') return;
+      const menu = event
+        .composedPath()
+        .find(el => el.tagName === 'YTD-MENU-SERVICE-ITEM-DOWNLOAD-RENDERER');
+      if (!menu || menu.primaryAction !== 'ACTION_REMOVE' || menu.hasSecondaryContent) return;
+      const id = menu.data?.serviceEndpoint?.offlineVideoEndpoint?.videoId;
+      if (!isVideoId(id)) return;
+      const player = getPlayer();
+      const entry = {
+        player,
+        store: connect().catch(() => null),
+        after: Date.now() + UNDO_DELAY_MS,
+      };
+      removals.set(id, entry);
+      entry.monitor = watchRemovals(player);
+      scheduleRemoval();
+    },
+    true
+  );
+
+  window.addEventListener('pagehide', () => {
+    reset();
+    removals.clear();
+    scheduleRemoval();
+  });
+
+  async function stillDeleted(id, initial) {
+    const current = await connect();
+    if (!current || initial.db !== current.db) return;
+    const { api, db, read } = current;
+    if (!api.listRows) return;
+    const actions = await api.listRows(db, 'offlineOrchestrationActionWrapperEntity');
+    if (
+      !Array.isArray(actions) ||
+      actions.some(
+        a =>
+          !a?.key ||
+          !a.actionProto?.entityKey ||
+          a.rootActionId === id ||
+          api.decode(a.key).entityId === id ||
+          [id, '!*$_ALL_ENTITIES_!*$'].includes(api.decode(a.actionProto.entityKey).entityId)
+      )
+    )
+      return;
+    const [transfer, status] = await read(id, 'transfer', 'downloadStatusEntity');
+    return (
+      transfer?.transferState === TRANSFER_COMPLETE &&
+      status?.downloadState === USER_DELETED &&
+      (await connect())?.db === db
+    );
+  }
+
+  async function finishRemoval(id, entry) {
+    const { player } = entry;
+    if (
+      entry.cancelled ||
+      document.hidden ||
+      location.pathname !== '/feed/downloads' ||
+      typeof player?.queueOfflineAction !== 'function'
+    )
+      return;
+    const initial = await entry.store;
+    if (initial?.api.listRows) {
+      if (!(await stillDeleted(id, initial))) return;
+    } else if (
+      !entry.confirmed ||
+      !monitor ||
+      entry.monitor !== monitor ||
+      player.updateDownloadState !== monitor.onUpdate ||
+      player.queueOfflineAction !== monitor.onQueue
+    ) {
+      return;
+    }
+    if (
+      entry.cancelled ||
+      removals.get(id) !== entry ||
+      document.hidden ||
+      location.pathname !== '/feed/downloads' ||
+      player !== getPlayer() ||
+      Array.from(document.querySelectorAll('a#video-title-link[href]')).some(
+        a => new URL(a.href).searchParams.get('v') === id && a.getClientRects().length
+      )
+    )
+      return;
+    await player.queueOfflineAction(
+      id,
+      'mainVideoEntity',
+      'OFFLINE_ORCHESTRATION_ACTION_TYPE_DELETE',
+      { offlineLoggingData: { offlineDeleteReason: 'OFFLINE_DELETE_REASON_USER_INITIATED' } }
+    );
+  }
+
+  async function finishRemovals() {
+    removing = true;
+    try {
+      for (const [id, entry] of [...removals]) {
+        if (Date.now() < entry.after || removals.get(id) !== entry) continue;
+        try {
+          await finishRemoval(id, entry);
+        } catch {
+          // One failed request must not block other removals.
+        } finally {
+          if (removals.get(id) === entry) removals.delete(id);
+        }
+      }
+    } finally {
+      removing = false;
+      scheduleRemoval();
+    }
+  }
+})();

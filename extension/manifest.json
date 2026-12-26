@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Offline Queue Helper for YouTube",
+  "version": "0.5.1",
+  "description": "Stops deleted YouTube Premium downloads from reappearing and automatically plays downloaded videos instead of streaming them.",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": { "default_popup": "popup.html" },
+  "content_scripts": [{
+    "matches": ["https://www.youtube.com/*"],
+    "js": ["helper.js"],
+    "world": "MAIN",
+    "run_at": "document_start"
+  }, {
+    "matches": ["https://www.youtube.com/*"],
+    "js": ["status.js"],
+    "run_at": "document_start"
+  }]
+}
