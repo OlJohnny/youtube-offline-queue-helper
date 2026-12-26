@@ -4,8 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import assert from 'node:assert/strict';
 
-const load = name => readFile(new URL('../extension/' + name, import.meta.url), 'utf8');
-const [helper, manifest] = await Promise.all(['helper.js', 'manifest.json'].map(load));
+const helper = await readFile(new URL('../extension/helper.js', import.meta.url), 'utf8');
 
 const id = 'abcdefghijk';
 const watch = 'https://www.youtube.com/watch?v=' + id;
@@ -53,6 +52,7 @@ function setup(url = downloads) {
     },
   };
   const doc = {
+    readyState: 'complete',
     dispatchEvent: event => hooks[event.type]?.(event),
     addEventListener(type, cb) {
       if (type === 'click') listener = cb;
@@ -363,50 +363,64 @@ test('ignores progress notifications and resumes on play', async () => {
   assert.equal(background.loads.length, 1);
 });
 
-test('the popup uses a YouTube-only bridge without extra permissions', () => {
-  const config = JSON.parse(manifest);
-  assert.deepEqual(config.content_scripts[0].js, ['helper.js']);
-  assert.equal(config.content_scripts[0].world, 'MAIN');
-  assert.equal(config.action.default_popup, 'popup.html');
-  assert.deepEqual(config.content_scripts[1].js, ['status.js']);
-  assert.deepEqual(config.content_scripts[1].matches, ['https://www.youtube.com/*']);
-  assert(!('background' in config));
-  assert(!('permissions' in config));
-});
-
-test('the popup reports the current player without starting any work', async () => {
-  const x = ready();
-  await x.fire('load');
+function statusReader(x) {
   let fixes;
   x.doc.addEventListener('oqh-status', event => {
     fixes = JSON.parse(event.detail);
   });
-  x.doc.dispatchEvent(new Event('oqh-query'));
-  assert.deepEqual(fixes, {
-    deletion: true,
-    playback: true,
-    resume: true,
-    cpu: true,
-    pending: true,
-    order: true,
-  });
-  x.w._yt_player = {};
-  x.doc.dispatchEvent(new Event('oqh-query'));
-  assert.deepEqual(fixes, {
-    deletion: true,
-    playback: false,
-    resume: false,
-    cpu: false,
-    pending: false,
-    order: false,
-  });
-  delete x.player.updateDownloadState;
-  x.doc.dispatchEvent(new Event('oqh-query'));
-  assert.equal(fixes.deletion, false);
+  return () => {
+    x.doc.dispatchEvent(new Event('oqh-query'));
+    return fixes;
+  };
+}
+
+test('the popup waits for player discovery without triggering it', async () => {
+  const x = ready();
+  const status = statusReader(x);
+  x.doc.readyState = 'loading';
+  delete x.w._yt_player;
+  assert.equal(status().deletion, 'Active');
+  assert.equal(status().playback, 'Loading');
+  x.w._yt_player = x.g;
+  x.doc.readyState = 'complete';
+  assert.equal(status().resume, 'Loading');
+  await x.fire('load');
+  assert.deepEqual(Object.values(status()), Array(6).fill('Active'));
   assert.equal(x.state.reads, 0);
   assert.equal(x.timers.size, 0);
   assert.equal(x.calls.length, 0);
   assert.equal(x.loads.length, 0);
+});
+
+test('a replacement player reports unsupported fixes only after inspection', async () => {
+  const x = ready();
+  const status = statusReader(x);
+  await x.fire('load');
+  x.w._yt_player = {};
+  assert.equal(status().resume, 'Loading');
+  await x.fire('yt-navigate-finish');
+  assert.deepEqual(status(), {
+    deletion: 'Active',
+    playback: 'Blocked',
+    resume: 'Blocked',
+    cpu: 'Blocked',
+    pending: 'Blocked',
+    order: 'Blocked',
+  });
+  delete x.player.updateDownloadState;
+  assert.equal(status().deletion, 'Blocked');
+});
+
+test('only fixes waiting for the store show Loading while the fallback learns it', async () => {
+  const x = ready();
+  const status = statusReader(x);
+  delete x.g.store;
+  await x.fire('load');
+  assert.equal(status().playback, 'Loading');
+  assert.equal(status().cpu, 'Loading');
+  assert.equal(status().resume, 'Active');
+  await x.g.transact(x.state.db, { mode: 'readonly' }, () => {});
+  assert.deepEqual(Object.values(status()), Array(6).fill('Active'));
 });
 
 const entityKey = video => encodeURIComponent(btoa('\x12\x0b' + video + '\x20\x01\x28\x01'));

@@ -416,10 +416,14 @@
   function resolvePlayer() {
     const raw = window._yt_player;
     if (!raw || typeof raw !== 'object') return;
-    if (players.has(raw)) return players.get(raw);
+    const cached = players.get(raw);
+    if (cached) return cached;
     const api = discover(raw);
-    // A script can fire while base.js is still initializing.
-    if (!api.transaction && !api.single && !api.list) return;
+    // Mark an unsuccessful inspection, but retry on later player events.
+    if (!api.transaction && !api.single && !api.list) {
+      players.set(raw, null);
+      return;
+    }
     players.set(raw, api);
     const readable = api.read && api.encode && api.decode;
     const writable = entry => entry && Object.getOwnPropertyDescriptor(raw, entry.key)?.writable;
@@ -436,11 +440,13 @@
         api.getStore = () => raw[api.factory.key]();
       } else if (writable(api.transaction)) {
         // If the factory changed, learn the store from a normal YouTube call.
+        api.waitingForStore = true;
         const key = api.transaction.key;
         const transact = raw[key];
         raw[key] = function (db) {
           if (typeof db?.observe === 'function' && api.db !== db) {
             api.db = db;
+            api.waitingForStore = false;
             api.getStore = () => Promise.resolve(api.db);
             observeStore?.(db);
             queueMicrotask(install);
@@ -466,8 +472,16 @@
 
   // Report enabled fixes without opening the store or inspecting a video.
   document.addEventListener('oqh-query', () => {
-    const api = players.get(window._yt_player);
+    const raw = window._yt_player;
+    const api = players.get(raw);
     const player = getPlayer();
+    const starting = document.readyState !== 'complete' || !players.has(raw);
+    const waiting = api?.waitingForStore;
+    const playerReady = typeof player?.getPlayerResponse === 'function';
+    const status = (active, pending) => {
+      if (active) return 'Active';
+      return starting || pending ? 'Loading' : 'Blocked';
+    };
     const writes =
       !!api?.writeHook &&
       api.raw[api.write.key] === api.writeHook &&
@@ -477,12 +491,18 @@
       ((canRead(api) && api.listRows) || typeof player.updateDownloadState === 'function');
     const repair = writes || canRepair(api);
     const fixes = {
-      deletion: writes || retry,
-      playback: canRead(api) && canPlay(api, player),
-      resume: writes,
-      cpu: !!api?.scanHook && api.raw[api.list.key] === api.scanHook && !!(api.factory || api.db),
-      pending: repair && !!api.media,
-      order: repair,
+      deletion: status(writes || retry, !playerReady || waiting),
+      playback: status(
+        canRead(api) && canPlay(api, player),
+        !playerReady || (waiting && api.media)
+      ),
+      resume: status(writes),
+      cpu: status(
+        api?.scanHook && api.raw[api.list.key] === api.scanHook && (api.factory || api.db),
+        api?.scanHook && waiting
+      ),
+      pending: status(repair && api.media, waiting && api.media && api.write),
+      order: status(repair, waiting && api.write),
     };
     document.dispatchEvent(new CustomEvent('oqh-status', { detail: JSON.stringify(fixes) }));
   });
