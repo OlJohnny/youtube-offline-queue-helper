@@ -1,6 +1,7 @@
 const labels = {
   deletion: 'Keep downloads deleted',
   playback: 'Play downloaded copies',
+  buffer: 'Target a 45-second buffer',
   resume: 'Keep your place',
   cpu: 'Avoid repeated queue scans',
   cleanup: 'Speed up download cleanup',
@@ -21,7 +22,7 @@ for (const [key, label] of Object.entries(labels)) {
 }
 
 function render(fixes) {
-  idleNote.hidden = fixes?.cpu !== 'Idle' && fixes?.cleanup !== 'Idle';
+  idleNote.hidden = !fixes || !Object.values(fixes).includes('Idle');
   for (const [key, state] of rows) {
     const value = fixes ? fixes[key] : 'Loading';
     if (!['Loading', 'Idle', 'Active', 'Blocked'].includes(value)) throw Error('Unknown status');

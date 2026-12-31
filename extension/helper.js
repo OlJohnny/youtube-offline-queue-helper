@@ -19,7 +19,7 @@
       const code = source(fn);
       if (
         code.length > 3000 ||
-        !/EntityStore|entityType|yt-player-lv|readonly|\|\||encodeURIComponent|openKeyCursor|\.cursor\.continue/.test(code)
+        !/EntityStore|entityType|yt-player-lv|readonly|\|\||encodeURIComponent|openKeyCursor|\.cursor\.continue|addOnDisposeCallback/.test(code)
       )
         continue;
       functions.push({ key, fn, code: compact(code) });
@@ -48,6 +48,9 @@
       s => s.includes('decodeURIComponent(') && s.includes('entityType:') && s.includes('entityId:')
     );
     const media = unique(s => s.includes('.get("yt-player-lv")') && s.includes('JSON.parse('));
+    const register = unique(s =>
+      /\.addOnDisposeCallback\([\w$]+\.[\w$]+\([\w$]+\.[\w$]+,[\w$]+\)\);?}$/.test(s)
+    );
 
     // The persistent store is a memoized zero-argument factory. Require a
     // unique match alongside the entity APIs. Never probe arbitrary getters.
@@ -88,6 +91,7 @@
     const bind = entry => entry?.fn.bind(raw);
     return {
       raw,
+      register,
       cursor,
       field,
       advance,
@@ -108,6 +112,185 @@
       readFn: read?.fn,
       group,
     };
+  }
+
+  // SABR supplies separate audio and video targets. The player stops at the
+  // smaller one, subject to its own time and memory limits.
+  const BUFFER_TARGET_MS = 45_000;
+  const MAX_VIDEO_BYTES = 128 * 1024 * 1024;
+
+  // Some builds store property names in a shared string table.
+  function playerSource(raw, fn) {
+    return source(fn).replace(/\[[\w$]+\.([\w$]+)\[(\d+)\]\]/g, (text, key, index) => {
+      const table = Object.getOwnPropertyDescriptor(raw, key)?.value;
+      return Array.isArray(table) ? '.' + table[index] : text;
+    });
+  }
+
+  function bufferPolicyMethod(raw, controller) {
+    const proto = Object.getPrototypeOf(controller);
+    const candidates = Object.entries(Object.getOwnPropertyDescriptors(proto)).filter(([, desc]) => {
+      if (typeof desc.value !== 'function' || desc.value.length !== 2) return false;
+      const code = playerSource(raw, desc.value);
+      return code.includes('.backoffTimeMs') && code.includes('.playbackCookie');
+    });
+    if (candidates.length === 1) return candidates[0][0];
+  }
+
+  function videoBudget(raw, controller) {
+    const { policy, videoTrack } = controller;
+    if (!policy || controller.loader.policy !== policy) return;
+    // The policy initializes the video, audio and time limits together.
+    // The track keeps the highest byte rate seen across quality switches.
+    const init = compact(playerSource(raw, Object.getPrototypeOf(policy).constructor));
+    const limits = init.match(/this\.([\w$]+)=20971520;this\.[\w$]+=8388608;this\.([\w$]+)=120;/);
+    if (!limits) return;
+    const [, bytes, seconds] = limits;
+    const rates = new Set();
+    const proto = Object.getPrototypeOf(videoTrack);
+    for (const { value } of Object.values(Object.getOwnPropertyDescriptors(proto))) {
+      if (typeof value !== 'function' || value.length !== 1) continue;
+      const code = compact(playerSource(raw, value));
+      const match = code.match(/this\.([\w$]+)=Math\.max\(this\.\1,[\w$]+\.info\.[\w$]+\.info\.\1\|\|0\)/);
+      if (match) rates.add(match[1]);
+    }
+    if (rates.size !== 1) return;
+    const [rate] = rates;
+    // Some players also set a separate MiB cap for formats up to 1080p.
+    // Leave disabled (zero) or ambiguous overrides alone.
+    const overrides = [...init.matchAll(/this\.([\w$]+)=Number\([\w$]+\.[\w$]+\.[\w$]+\([\w$]+\)\)\*1048576;/g)];
+    const hd = overrides.length === 1 ? overrides[0][1] : undefined;
+    const hdLimit = hd && policy[hd];
+    let hdApplied = hdLimit;
+    const nativeSizes = [20, 35, 100].map(mib => mib * 1024 * 1024);
+    let baseline = policy[bytes];
+    let applied = baseline;
+    let timeLimit = policy[seconds];
+    if (!nativeSizes.includes(baseline) || !Number.isFinite(timeLimit)) return;
+
+    return enabled => {
+      const current = policy[bytes];
+      // Quality changes can install a new native budget. A quota error
+      // shrinks the budget or time limit. Never undo that reduction.
+      if (
+        policy[seconds] < timeLimit ||
+        (current !== applied && !nativeSizes.includes(current)) ||
+        (hdLimit > 0 && policy[hd] !== hdApplied)
+      )
+        return false;
+      if (current !== applied) baseline = current;
+      timeLimit = policy[seconds];
+      const perSecond = videoTrack[rate];
+      const duration = Math.min(BUFFER_TARGET_MS / 1000, timeLimit > 0 ? timeLimit : Infinity);
+      const target = enabled && Number.isFinite(perSecond) && perSecond > 0
+        ? Math.min(MAX_VIDEO_BYTES, Math.ceil(perSecond * duration))
+        : 0;
+      applied = Math.max(baseline, target);
+      if (current !== applied) policy[bytes] = applied;
+      if (hdLimit > 0 && hdLimit < MAX_VIDEO_BYTES) {
+        const next = Math.max(hdLimit, target);
+        if (next !== hdApplied) policy[hd] = hdApplied = next;
+      }
+      return true;
+    };
+  }
+
+  function playingStream(data, policy) {
+    const id = watchId();
+    if (
+      !id || data.videoId !== id || (policy.videoId && policy.videoId !== id) ||
+      data.isLivePlayback || data.cotn || data.isAd() !== false
+    )
+      return;
+    const player = getPlayer();
+    const media = player?.querySelector('video');
+    if (
+      media && !media.paused && !media.ended && !media.seeking &&
+      !player.classList.contains('ad-showing') && !player.getPlayerResponse()?.cotn &&
+      player.getVideoData()?.video_id === id
+    )
+      return media;
+  }
+
+  function extendStreamBuffer(api, controller) {
+    const method = bufferPolicyMethod(api.raw, controller);
+    if (!method || Object.hasOwn(controller, method)) return;
+    const original = controller[method];
+    let budget;
+    try {
+      budget = videoBudget(api.raw, controller);
+    } catch {
+      // Time targets still work without a recognized byte limit.
+    }
+    let lastEnd;
+    let stalled = 0;
+    controller[method] = function (policy, request) {
+      let extend = false;
+      try {
+        const data = this.videoData;
+        const audio = policy?.targetAudioReadaheadMs;
+        const video = policy?.targetVideoReadaheadMs;
+        const valid = Number.isFinite(audio) && audio > 0 && Number.isFinite(video) && video > 0;
+        const media = valid && playingStream(data, policy);
+        if (media) {
+          // A seek can leave several buffered ranges. Only count the one at
+          // the playhead. Back off if extra requests aren't extending it.
+          const ranges = media.buffered;
+          const time = media.currentTime;
+          let end = 0;
+          for (let i = 0; i < ranges.length; i++) {
+            if (ranges.start(i) <= time && time <= ranges.end(i)) {
+              end = ranges.end(i);
+              break;
+            }
+          }
+          stalled = end === lastEnd ? stalled + 1 : 0;
+          lastEnd = end;
+          extend = stalled < 3;
+          if (extend && Math.min(audio, video) < BUFFER_TARGET_MS) {
+            policy = {
+              ...policy,
+              targetAudioReadaheadMs: Math.max(audio, BUFFER_TARGET_MS),
+              targetVideoReadaheadMs: Math.max(video, BUFFER_TARGET_MS),
+            };
+          }
+          api.bufferId = extend ? data.videoId : undefined;
+        } else if (data.videoId === api.bufferId) {
+          api.bufferId = undefined;
+        }
+      } catch {
+        // A changed player must still receive its original request policy.
+      }
+      if (budget) {
+        try {
+          if (!budget(extend)) budget = undefined;
+        } catch {
+          budget = undefined;
+        }
+      }
+      return original.call(this, policy, request);
+    };
+  }
+
+  // The player registers the request controller with its loader for disposal.
+  // Only inspect objects that share both media tracks with their owner.
+  function watchStreamControllers(api) {
+    const { raw, register } = api;
+    raw[register.key] = function (owner, child) {
+      const result = register.fn.apply(this, arguments);
+      try {
+        if (
+          child?.loader === owner && child?.videoData &&
+          child.audioTrack && child.audioTrack === owner.audioTrack &&
+          child.videoTrack && child.videoTrack === owner.videoTrack
+        )
+          extendStreamBuffer(api, child);
+      } catch {
+        // Leave unfamiliar or read-only controllers alone.
+      }
+      return result;
+    };
+    api.bufferHook = raw[register.key];
   }
 
   // YouTube's orphan cleanup visits every media chunk in a single transaction.
@@ -512,13 +695,14 @@
     // Mark an unsuccessful inspection, but retry on later player events.
     const writable = entry => entry && Object.getOwnPropertyDescriptor(raw, entry.key)?.writable;
     const canBatch = api.field && writable(api.cursor) && writable(api.advance);
-    if (!api.transaction && !api.single && !api.list && !canBatch) {
+    if (!api.transaction && !api.single && !api.list && !canBatch && !writable(api.register)) {
       players.set(raw, null);
       return;
     }
     players.set(raw, api);
     const readable = api.read && api.encode && api.decode;
     if (canBatch) batchMediaKeys(api);
+    if (writable(api.register)) watchStreamControllers(api);
     if (writable(api.list)) filterIdleScans(api);
     if (readable && writable(api.transaction) && writable(api.write) && api.group) {
       protectWrites(api);
@@ -594,6 +778,10 @@
         !playerReady || (waiting && api.media)
       ),
       resume: status(writes),
+      buffer: onDemand(
+        api?.bufferHook && api.raw[api.register.key] === api.bufferHook,
+        api?.bufferId && api.bufferId === watchId() ? true : undefined
+      ),
       cpu: onDemand(scan, api?.observing, waiting),
       cleanup: onDemand(cleanup, api?.batching),
       pending: status(repair && api.media, waiting && api.media && api.write),
@@ -704,6 +892,7 @@
       start: String(start),
     });
     state.switched = true;
+    state.store.api.bufferId = undefined;
     state.unsubscribe?.();
     const clear = () => {
       clearTimeout(timer);

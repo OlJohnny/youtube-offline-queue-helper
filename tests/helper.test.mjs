@@ -411,6 +411,205 @@ function statusReader(x) {
   };
 }
 
+async function streaming({
+  indexed = false,
+  ambiguous = false,
+  hd = 0,
+  rate = 0,
+  seconds = 120,
+  unknownTrack = false,
+} = {}) {
+  const x = setup(watch);
+  const { g, video } = x;
+  delete x.state.transfer;
+  g.bind = (fn, child) => () => fn(child);
+  g.dispose = child => child.dispose();
+  g.register = function (owner, child) {
+    owner.addOnDisposeCallback(g.bind(g.dispose, child));
+  };
+  g.names = ['backoffTimeMs', 'playbackCookie'];
+  class Controller {
+    receive(policy, number) {
+      this.delay = policy.backoffTimeMs;
+      this.cookie = policy.playbackCookie;
+      this.number = number;
+      return policy;
+    }
+  }
+  if (indexed) {
+    Controller.prototype.receive = function (policy, number) {
+      this.delay = policy[g.names[0]];
+      this.cookie = policy[g.names[1]];
+      this.number = number;
+      return policy;
+    };
+  }
+  if (ambiguous) Controller.prototype.other = Controller.prototype.receive;
+  class Limits {
+    constructor(config, key) {
+      this.videoBytes = 20971520;
+      this.audioBytes = 8388608;
+      this.seconds = 120;
+      this.hdBytes = Number(config.flags.get(key)) * 1048576;
+    }
+  }
+  class VideoTrack {
+    constructor() { this.byteRate = rate; }
+    update(chunk) {
+      this.byteRate = Math.max(this.byteRate, chunk.info.stream.info.byteRate || 0);
+    }
+  }
+  const limits = new Limits({ flags: new Map([['hd', hd]]) }, 'hd');
+  limits.seconds = seconds;
+  let dispose;
+  const loader = {
+    policy: limits,
+    audioTrack: {},
+    videoTrack: unknownTrack ? { byteRate: rate } : new VideoTrack(),
+    addOnDisposeCallback(fn) { dispose = fn; },
+  };
+  const data = { videoId: id, isAd: () => false, isLivePlayback: false };
+  const controller = Object.assign(new Controller(), {
+    loader, policy: limits, audioTrack: loader.audioTrack, videoTrack: loader.videoTrack, videoData: data,
+    dispose() { this.disposed = true; },
+  });
+  video.buffered = { length: 1, start: () => 120, end: () => 135 };
+  const policy = Object.freeze({
+    videoId: id,
+    targetAudioReadaheadMs: 10000,
+    targetVideoReadaheadMs: 12000,
+    playbackCookie: new Uint8Array([9]),
+    backoffTimeMs: 1500,
+  });
+  await x.fire('load');
+  g.register(loader, controller);
+  const send = (input = policy) => controller.receive(input, 17);
+  return { ...x, controller, data, limits, policy, send, dispose, status: statusReader(x) };
+}
+
+test('sizes the video budget from bytes per second without changing audio or longer time limits', async () => {
+  const x = await streaming({ rate: 250000, hd: 8 });
+  x.send();
+  assert.equal(x.limits.videoBytes, 20 * 1024 ** 2);
+  assert.equal(x.limits.hdBytes, 250000 * 45);
+  x.controller.videoTrack.byteRate = 2500000;
+  x.limits.videoBytes = 35 * 1024 ** 2;
+  x.send();
+  assert.equal(x.limits.videoBytes, 112500000);
+  x.controller.videoTrack.byteRate = 6000000;
+  x.send();
+  assert.equal(x.limits.videoBytes, 128 * 1024 ** 2);
+  assert.equal(x.limits.hdBytes, 128 * 1024 ** 2);
+  assert.equal(x.limits.audioBytes, 8 * 1024 ** 2);
+  assert.equal(x.limits.seconds, 120);
+});
+
+test('respects native budget reductions for the rest of the stream', async () => {
+  for (const field of ['videoBytes', 'seconds', 'hdBytes']) {
+    const x = await streaming({ rate: 2000000, hd: 8 });
+    x.send();
+    assert.equal(x.limits.videoBytes, 90000000);
+    x.limits[field] *= 0.8;
+    const reduced = { ...x.limits };
+    x.controller.videoTrack.byteRate *= 2;
+    x.send();
+    x.send();
+    assert.deepEqual({ ...x.limits }, reduced);
+  }
+});
+
+test('limits the extra memory to the configured duration and skips unrecognized tracks', async () => {
+  const short = await streaming({ rate: 2000000, seconds: 25 });
+  short.send();
+  assert.equal(short.limits.videoBytes, 50000000);
+  assert.equal(short.limits.seconds, 25);
+  const unknown = await streaming({ rate: 2000000, unknownTrack: true });
+  assert.equal(unknown.send().targetVideoReadaheadMs, 45000);
+  assert.equal(unknown.limits.videoBytes, 20971520);
+});
+
+test('uses the native video budget for unavailable rates and paused playback', async () => {
+  const x = await streaming({ rate: NaN });
+  x.send();
+  assert.equal(x.limits.videoBytes, 20971520);
+  x.controller.videoTrack.byteRate = 2000000;
+  x.send();
+  assert.equal(x.limits.videoBytes, 90000000);
+  assert.equal(x.limits.hdBytes, 0);
+  x.video.paused = true;
+  x.send();
+  assert.equal(x.limits.videoBytes, 20971520);
+});
+
+test('raises only short SABR targets and preserves timing, metadata and disposal', async () => {
+  for (const indexed of [false, true]) {
+    const x = await streaming({ indexed });
+    assert.equal(x.status().buffer, 'Idle');
+    const changed = x.send();
+    assert.equal(changed.targetAudioReadaheadMs, 45000);
+    assert.equal(changed.targetVideoReadaheadMs, 45000);
+    assert.equal(x.policy.targetAudioReadaheadMs, 10000);
+    assert.equal(x.controller.cookie, x.policy.playbackCookie);
+    assert.equal(x.controller.delay, 1500);
+    assert.equal(x.controller.number, 17);
+    assert.equal(x.status().buffer, 'Active');
+    const longer = { ...x.policy, targetAudioReadaheadMs: 60000 };
+    assert.equal(x.send(longer).targetAudioReadaheadMs, 60000);
+    longer.targetVideoReadaheadMs = 90000;
+    assert.equal(x.send(longer), longer);
+    x.loc.href = downloads;
+    assert.equal(x.status().buffer, 'Idle');
+    x.dispose();
+    assert.equal(x.controller.disposed, true);
+  }
+});
+
+test('leaves other playback modes, changed controllers and invalid policies alone', async () => {
+  const ambiguous = await streaming({ ambiguous: true });
+  assert.equal(ambiguous.send(), ambiguous.policy);
+  const normal = await streaming();
+  for (const change of [
+    { targetAudioReadaheadMs: 0 },
+    { targetVideoReadaheadMs: undefined },
+    { targetVideoReadaheadMs: Infinity },
+    { videoId: 'other' },
+  ]) {
+    const input = { ...normal.policy, ...change };
+    assert.equal(normal.send(input), input);
+  }
+  for (const mutate of [
+    x => (x.data.isLivePlayback = true),
+    x => (x.data.isAd = () => true),
+    x => (x.data.cotn = 'local'),
+    x => (x.response.cotn = 'local'),
+    x => (x.player.classList.contains = () => true),
+    x => (x.data.videoId = 'other'),
+    x => (x.loc.pathname = '/shorts'),
+    x => (x.video.paused = true),
+    x => (x.video.seeking = true),
+    x => (x.video.buffered = null),
+  ]) {
+    const x = await streaming({ rate: 2500000 });
+    mutate(x);
+    assert.equal(x.send(), x.policy, mutate.toString());
+    assert.equal(x.limits.videoBytes, 20971520, mutate.toString());
+  }
+});
+
+test('falls back to the native target until the buffer at the playhead grows', async () => {
+  const x = await streaming({ rate: 2500000 });
+  let end = 140;
+  x.video.buffered = { length: 2, start: i => i ? 200 : 100, end: i => i ? 220 : end };
+  for (let i = 0; i < 3; i++) assert.equal(x.send().targetAudioReadaheadMs, 45000);
+  assert.equal(x.send(), x.policy);
+  assert.equal(x.limits.videoBytes, 20971520);
+  assert.equal(x.status().buffer, 'Idle');
+  end += 5;
+  assert.equal(x.send().targetAudioReadaheadMs, 45000);
+  assert.equal(x.limits.videoBytes, 112500000);
+  assert.equal(x.timers.size, 0);
+});
+
 test('the popup waits for player discovery without triggering it', async () => {
   const x = ready();
   const status = statusReader(x);
@@ -422,7 +621,8 @@ test('the popup waits for player discovery without triggering it', async () => {
   x.doc.readyState = 'complete';
   assert.equal(status().resume, 'Loading');
   await x.fire('load');
-  const { cpu, cleanup, ...other } = status();
+  const { cpu, cleanup, buffer, ...other } = status();
+  assert.equal(buffer, 'Blocked');
   assert.equal(cpu, 'Idle');
   assert.equal(cleanup, 'Blocked');
   assert.deepEqual(Object.values(other), Array(5).fill('Active'));
@@ -443,6 +643,7 @@ test('a replacement player reports unsupported fixes only after inspection', asy
     deletion: 'Active',
     playback: 'Blocked',
     resume: 'Blocked',
+    buffer: 'Blocked',
     cpu: 'Blocked',
     cleanup: 'Blocked',
     pending: 'Blocked',
@@ -465,7 +666,8 @@ test('only fixes waiting for the store show Loading while the fallback learns it
   await runInNewContext('g.list(db, "transfer")', { g: x.g, db: x.state.db }, {
     filename: '/s/player/test/offline.js',
   });
-  const { cleanup, ...other } = status();
+  const { cleanup, buffer, ...other } = status();
+  assert.equal(buffer, 'Blocked');
   assert.equal(cleanup, 'Blocked');
   assert.deepEqual(Object.values(other), Array(6).fill('Active'));
 });
