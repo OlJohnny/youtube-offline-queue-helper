@@ -19,7 +19,7 @@
       const code = source(fn);
       if (
         code.length > 3000 ||
-        !/EntityStore|entityType|yt-player-lv|readonly|\|\||encodeURIComponent/.test(code)
+        !/EntityStore|entityType|yt-player-lv|readonly|\|\||encodeURIComponent|openKeyCursor|\.cursor\.continue/.test(code)
       )
         continue;
       functions.push({ key, fn, code: compact(code) });
@@ -77,9 +77,20 @@
     const group = [readMany, write]
       .map(entry => entry?.code.match(/\.([\w$]+)\.all\(/)?.[1])
       .find(key => key && typeof raw[key]?.all === 'function');
+    const cursor = unique(s => s.includes('.openKeyCursor(') && s.includes('.openCursor('));
+    const field = cursor?.code.match(/\.([\w$]+)\.openKeyCursor\(/)?.[1];
+    const wrap = cursor?.code.match(/return([\w$]+)\([\w$]+\)\.then\(/)?.[1];
+    const advance =
+      wrap &&
+      unique(s =>
+        s.includes('.cursor.continue(') && s.includes('return' + wrap + '(') && s.includes('.request)')
+      );
     const bind = entry => entry?.fn.bind(raw);
     return {
       raw,
+      cursor,
+      field,
+      advance,
       transaction,
       write,
       factory,
@@ -99,51 +110,130 @@
     };
   }
 
-  // A bound callback hides its source. Learn which offline listener performs
-  // a full transfer scan on metadata-only updates. Always pass the first one.
-  function filterIdleScans(api) {
-    const { raw, factory, list } = api;
-    const observed = new WeakSet();
-    let active;
-    function observeStore(db) {
-      if (!db || observed.has(db) || typeof db.observe !== 'function') return;
-      const observe = db.observe;
-      db.observe = function (fn) {
-        if (
-          !fn?.name?.startsWith('bound ') ||
-          !/\/s\/player\/[^\s)]+\/offline\.js(?:\?[^)\s]*)?:\d+/.test(new Error().stack)
-        )
-          return observe.apply(this, arguments);
-        const listener = { db, scans: false };
-        return observe.call(this, changes => {
-          const keys = Object.keys(changes || {});
-          if (!keys.length || !keys.every(k => METADATA_ONLY.has(k))) return fn(changes);
-          if (listener.scans) return;
-          const previous = active;
-          active = listener;
-          try {
-            return fn(changes);
-          } finally {
-            active = previous;
-          }
-        });
-      };
-      observed.add(db);
-    }
-    raw[list.key] = function (db, type, ids) {
-      const result = list.fn.apply(this, arguments);
-      if (active && active.db === db && type === 'transfer' && ids == null) active.scans = true;
-      return result;
+  // YouTube's orphan cleanup visits every media chunk in a single transaction.
+  // Read pages of keys through the player's own request/transaction machinery.
+  // Its callback still decides which keys to delete, in the original order.
+  function batchMediaKeys(api) {
+    const { raw, cursor, field, advance } = api;
+    const size = 1024;
+    const item = { cursor: {} };
+    const next = function (row) {
+      if (row !== item) return advance.fn.apply(this, arguments);
     };
-    if (!factory) return observeStore;
-    let seen;
-    raw[factory.key] = function () {
-      const result = factory.fn.apply(this, arguments);
-      if (result !== seen && typeof result?.then === 'function') {
-        seen = result;
-        result.then(observeStore).catch(() => {});
+    raw[advance.key] = next;
+    raw[cursor.key] = function (store, options, visit) {
+      const media = store?.[field];
+      if (
+        media?.name !== 'media' ||
+        media.transaction?.mode !== 'readwrite' ||
+        typeof media.getAllKeys !== 'function' ||
+        !options ||
+        Object.keys(options).length ||
+        raw[advance.key] !== next ||
+        typeof visit !== 'function' ||
+        !isCleanup(compact(source(visit)), advance.key)
+      )
+        return cursor.fn.apply(this, arguments);
+
+      // The player unwraps request.result as row.cursor. Give it a page
+      // instead of a single key and advance only once per page.
+      api.batching = true;
+      const pages = { openKeyCursor: () => media.getAllKeys(undefined, size) };
+      return cursor.fn.call(this, { [field]: pages }, options, row => {
+        const keys = row.cursor;
+        for (const key of keys) {
+          item.cursor.key = key;
+          visit(item);
+        }
+        if (keys.length === size) {
+          const range = IDBKeyRange.lowerBound(keys[size - 1], true);
+          return advance.fn.call(raw, {
+            cursor: { continue() {} },
+            request: media.getAllKeys(range, size),
+          });
+        }
+      });
+    };
+    api.cursorHook = raw[cursor.key];
+    api.advanceHook = next;
+  }
+
+  function isCleanup(code, advance) {
+    const head = code.match(/^(?:function\(([\w$]+)\)|\(?([\w$]+)\)?=>)\{(?:var|let|const)([\w$]+)=/);
+    if (!head) return false;
+    const row = head[1] || head[2];
+    const id = head[3];
+    const key = row + '.cursor.key';
+    const body = code.slice(head[0].length);
+    const parts = body.replace(/;?}$/, '').split(';');
+    if (parts.length !== 3 || !parts[0].startsWith(key + '.match(')) return false;
+    const api = parts[0].match(/\.match\(([\w$]+)\.[\w$]+\)$/)?.[1];
+    if (!api || parts[2] !== 'return' + api + '.' + advance + '(' + row + ')') return false;
+    const [test, remove, extra] = parts[1].split('||');
+    const lookup = test.replace(/^\((.*)\)$/, '$1');
+    return (
+      extra === undefined &&
+      lookup.replace(/&&[\w$]+\[/, '&&[') === id + '&&[' + id + '[1]]' &&
+      remove?.replace(/^[\w$]+\./, '') === 'objectStore("media").delete(' + key + ')'
+    );
+  }
+
+  // Observe the store itself. The transfer manager may already be registered
+  // or may await other work before asking for the idle queue.
+  function filterIdleScans(api) {
+    const { raw, list } = api;
+    const stores = new WeakMap();
+    raw[list.key] = function (db, type, ids) {
+      if (type !== 'transfer' || ids != null) return list.fn.apply(this, arguments);
+      const site = new Error().stack?.split('\n')[2];
+      if (!/\/s\/player\/[^\s)]+\/offline\.js(?:\?[^)\s]*)?:\d+:\d+/.test(site))
+        return list.fn.apply(this, arguments);
+
+      if (typeof db?.observe !== 'function') {
+        api.observing = false;
+        return list.fn.apply(this, arguments);
       }
-      return result;
+      let state = stores.get(db);
+      if (!state) {
+        state = {};
+        try {
+          db.observe(changes => {
+            const keys = Object.keys(changes || {});
+            if (keys.length && keys.every(k => METADATA_ONLY.has(k))) state.progress = true;
+            else {
+              state.progress = false;
+              state.cached = undefined;
+            }
+          });
+        } catch {
+          api.observing = false;
+          return list.fn.apply(this, arguments);
+        }
+        stores.set(db, state);
+      }
+      api.observing = true;
+
+      // Let all observers receive the change before deciding. Never reuse
+      // a result after a transfer update, even if its read is still pending.
+      return Promise.resolve().then(async () => {
+        const cached = state.cached;
+        if (state.progress) {
+          queueMicrotask(() => { state.progress = false; });
+          if (cached?.site === site && Date.now() < cached.until) {
+            const snapshot = await cached.rows;
+            if (snapshot && state.cached === cached) return structuredClone(snapshot);
+          }
+        }
+        const rows = list.fn.apply(this, arguments);
+        const entry = { site, until: Date.now() + 60_000 };
+        state.cached = entry;
+        entry.rows = rows.then(result =>
+          state.cached === entry && result.every(row => row?.transferState === TRANSFER_COMPLETE)
+            ? structuredClone(result)
+            : null
+        ).catch(() => null);
+        return rows;
+      });
     };
   }
 
@@ -420,17 +510,16 @@
     if (cached) return cached;
     const api = discover(raw);
     // Mark an unsuccessful inspection, but retry on later player events.
-    if (!api.transaction && !api.single && !api.list) {
+    const writable = entry => entry && Object.getOwnPropertyDescriptor(raw, entry.key)?.writable;
+    const canBatch = api.field && writable(api.cursor) && writable(api.advance);
+    if (!api.transaction && !api.single && !api.list && !canBatch) {
       players.set(raw, null);
       return;
     }
     players.set(raw, api);
     const readable = api.read && api.encode && api.decode;
-    const writable = entry => entry && Object.getOwnPropertyDescriptor(raw, entry.key)?.writable;
-    const observeStore =
-      writable(api.list) && (!api.factory || writable(api.factory))
-        ? filterIdleScans(api)
-        : undefined;
+    if (canBatch) batchMediaKeys(api);
+    if (writable(api.list)) filterIdleScans(api);
     if (readable && writable(api.transaction) && writable(api.write) && api.group) {
       protectWrites(api);
       api.writeHook = raw[api.write.key];
@@ -448,7 +537,6 @@
             api.db = db;
             api.waitingForStore = false;
             api.getStore = () => Promise.resolve(api.db);
-            observeStore?.(db);
             queueMicrotask(install);
           }
           return transact.apply(this, arguments);
@@ -490,6 +578,15 @@
       typeof player?.queueOfflineAction === 'function' &&
       ((canRead(api) && api.listRows) || typeof player.updateDownloadState === 'function');
     const repair = writes || canRepair(api);
+    const scan = api?.scanHook && api.raw[api.list.key] === api.scanHook;
+    const cleanup =
+      api?.cursorHook &&
+      api.raw[api.cursor.key] === api.cursorHook &&
+      api.raw[api.advance.key] === api.advanceHook;
+    const onDemand = (installed, used, pending) =>
+      installed && used === undefined && !starting && !pending
+        ? 'Idle'
+        : status(installed && used, installed && pending);
     const fixes = {
       deletion: status(writes || retry, !playerReady || waiting),
       playback: status(
@@ -497,10 +594,8 @@
         !playerReady || (waiting && api.media)
       ),
       resume: status(writes),
-      cpu: status(
-        api?.scanHook && api.raw[api.list.key] === api.scanHook && (api.factory || api.db),
-        api?.scanHook && waiting
-      ),
+      cpu: onDemand(scan, api?.observing, waiting),
+      cleanup: onDemand(cleanup, api?.batching),
       pending: status(repair && api.media, waiting && api.media && api.write),
       order: status(repair, waiting && api.write),
     };
@@ -674,10 +769,8 @@
         });
       }
       const [transfer] = await read(id, 'transfer');
-      if (transfer?.transferState !== TRANSFER_COMPLETE || !transfer.cotn) {
-        state.checked = true;
-        return;
-      }
+      if (transfer?.transferState !== TRANSFER_COMPLETE || !transfer.cotn)
+        return rememberUnavailable(state);
       const [status, policy, data, current] = await read(
         id,
         'downloadStatusEntity',
@@ -699,10 +792,10 @@
         status?.downloadState === USER_DELETED ||
         policy?.action !== 'OFFLINE_VIDEO_POLICY_ACTION_OK' ||
         !(Number(policy.expirationTimestamp) > Date.now() / 1000) ||
-        !data?.playerResponseJson ||
-        api.media?.()?.[id] !== 1
+        !data?.playerResponseJson
       )
-        return;
+        return rememberUnavailable(state);
+      if (api.media?.()?.[id] !== 1) return rememberUnavailable(state, true);
       const original = state.player.getPlayerResponse();
       if (
         !original ||
@@ -712,8 +805,14 @@
         original.videoDetails.isLive
       )
         return;
-      const saved = JSON.parse(data.playerResponseJson);
-      if (saved?.videoDetails?.videoId !== id || saved.playabilityStatus?.status !== 'OK') return;
+      let saved;
+      try {
+        saved = JSON.parse(data.playerResponseJson);
+      } catch {
+        return rememberUnavailable(state);
+      }
+      if (saved?.videoDetails?.videoId !== id || saved.playabilityStatus?.status !== 'OK')
+        return rememberUnavailable(state);
       // Keep the live playhead rather than an older saved position.
       saved.cotn = current.cotn;
       switchSource(state, saved, original);
@@ -729,6 +828,13 @@
     }
   }
 
+  // Changes to the media index don't always produce an entity notification.
+  // Retry on a later playback event, without a timer or a background poll.
+  function rememberUnavailable(state, missingMedia = false) {
+    state.checked = true;
+    state.retryAt = missingMedia || !state.unsubscribe ? Date.now() + 30_000 : undefined;
+  }
+
   function onPlaybackEvent(event) {
     const id = watchId();
     const player = getPlayer();
@@ -742,7 +848,11 @@
     )
       reset();
     if (!id || !video || (event.target?.tagName === 'VIDEO' && event.target !== video)) return;
-    if (session?.switched || session?.checked || session?.busy) return;
+    if (session?.switched || session?.busy) return;
+    if (session?.checked) {
+      if (!session.retryAt || (event.type !== 'offline' && Date.now() < session.retryAt)) return;
+      session.checked = false;
+    }
     if (
       video.paused ||
       video.ended ||

@@ -18,6 +18,7 @@ const ro = { mode: 'readonly' },
 
 function setup({
   modify = () => {},
+  onList = () => {},
   time = '20',
   state = pending,
   media = 1,
@@ -55,7 +56,10 @@ function setup({
   const g = playerApi({
     db,
     read: key => structuredClone(rows.get(key)),
-    list: values,
+    list(type) {
+      onList(type);
+      return values(type);
+    },
     media: () => ({ [id]: media }),
     write({ data, entityType }) {
       writes.push(entityType);
@@ -64,8 +68,9 @@ function setup({
     },
   });
   const original = g.write;
-  modify(g);
+  modify(g, db);
   const context = {
+    structuredClone,
     queueMicrotask,
     window: {
       _yt_player: g,
@@ -251,38 +256,81 @@ test('an unknown media API leaves status alone but still protects dates and dele
   checkPair(x, deleted);
 });
 
-test('the CPU filter learns the scanning listener without relying on minified names', async () => {
+function queue({ early = false, deferred = false, file = '/s/player/test/offline.js' } = {}) {
+  let scans = 0;
+  let scan;
   const x = setup({
-    modify: g => {
+    modify(g, db) {
       delete g.write;
       delete g.decode;
+      scan = runInNewContext(
+        'async db => { if (deferred) await Promise.resolve(); return g.list(db, "transfer") }',
+        { g, deferred },
+        { filename: file }
+      );
+      if (early) db.observe(() => scan(db));
     },
+    onList: () => scans++,
   });
-  await x.g.store();
-  function attach(file, type) {
-    const calls = [];
-    runInNewContext(
-      'new (class ChangedName { constructor(){db.observe(this.changed.bind(this))} changed(x){calls.push(x); g.list(db,type)} })()',
-      { db: x.db, g: x.g, calls, type },
-      { filename: file }
-    );
-    return { calls, notify: x.listeners.at(-1) };
+  const register = async () => {
+    await x.g.store();
+    if (!early) x.db.observe(() => scan(x.db));
+  };
+  const progress = { videoPlaybackPositionEntity: new Set(['other']) };
+  const notify = async (changes = progress) => {
+    const [rows] = await Promise.all([...x.listeners].map(listener => listener(changes)));
+    return rows;
+  };
+  return { ...x, register, notify, scans: () => scans, progress };
+}
+
+test('reuses idle reads for early and deferred queue listeners', async () => {
+  for (const options of [{}, { early: true }, { deferred: true }, { early: true, deferred: true }]) {
+    const x = queue(options);
+    await x.register();
+    for (let i = 0; i < 1000; i++) await x.notify();
+    assert.equal(x.scans(), 1);
+    await x.notify({ transfer: new Set(['x']), ...x.progress });
+    await x.notify({ unknown: new Set(['x']) });
+    assert.equal(x.scans(), 3);
   }
-  const offline = '/s/player/test/offline.js';
-  const manager = attach(offline, 'transfer');
-  const unrelated = attach(offline, 'mainVideoEntity');
-  const other = attach('other.js', 'transfer');
-  const progress = { videoPlaybackPositionEntity: new Set(['x']) };
-  for (let i = 0; i < 1000; i++) manager.notify(progress);
-  assert.equal(manager.calls.length, 1);
-  manager.notify({ transfer: new Set(['x']), ...progress });
-  manager.notify({ unknown: new Set(['x']) });
-  assert.equal(manager.calls.length, 3);
-  for (const listener of [unrelated, other]) {
-    listener.notify(progress);
-    listener.notify(progress);
-    assert.equal(listener.calls.length, 2);
-  }
+});
+
+test('queue changes invalidate snapshots and active transfers always use fresh rows', async () => {
+  const x = queue();
+  await x.register();
+  await x.notify();
+  const copy = await x.notify();
+  copy[0].cotn = 'mutated';
+  assert.equal((await x.notify())[0].cotn, 'test');
+  x.read('transfer').transferState = 'TRANSFER_STATE_TRANSFER_IN_QUEUE';
+  const update = await x.notify({ transfer: new Set(['x']) });
+  assert.equal(update[0].transferState, 'TRANSFER_STATE_TRANSFER_IN_QUEUE');
+  await x.notify();
+  assert.equal(x.scans(), 3);
+});
+
+test('a burst of progress notifications shares the same pending queue read', async () => {
+  const x = queue({ early: true });
+  await x.register();
+  await Promise.all(Array.from({ length: 100 }, () => x.notify()));
+  assert.equal(x.scans(), 1);
+  await x.notify({ transfer: new Set(['other']) });
+  assert.equal(x.scans(), 2);
+});
+
+test('leaves other scripts and explicit transfer reads untouched', async () => {
+  const x = queue({ file: 'other.js' });
+  await x.register();
+  await x.notify();
+  await x.notify();
+  assert.equal(x.scans(), 2);
+  const y = queue();
+  await y.register();
+  await y.notify();
+  await y.g.list(y.db, 'transfer');
+  await y.g.list(y.db, 'transfer');
+  assert.equal(y.scans(), 3);
 });
 
 test('progress survives a refresh that no longer writes download status', async () => {

@@ -1,13 +1,15 @@
 const labels = {
   deletion: 'Keep downloads deleted',
-  playback: 'Play the downloaded copy',
+  playback: 'Play downloaded copies',
   resume: 'Keep your place',
-  cpu: 'Reduce CPU usage',
+  cpu: 'Avoid repeated queue scans',
+  cleanup: 'Speed up download cleanup',
   pending: 'Fix stuck “Pending” labels',
   order: 'Sort by download date',
 };
 
 const main = document.querySelector('main');
+const idleNote = document.querySelector('p');
 const rows = new Map();
 main.replaceChildren();
 for (const [key, label] of Object.entries(labels)) {
@@ -19,9 +21,10 @@ for (const [key, label] of Object.entries(labels)) {
 }
 
 function render(fixes) {
+  idleNote.hidden = fixes?.cpu !== 'Idle' && fixes?.cleanup !== 'Idle';
   for (const [key, state] of rows) {
     const value = fixes ? fixes[key] : 'Loading';
-    if (!['Loading', 'Active', 'Blocked'].includes(value)) throw Error('Unknown status');
+    if (!['Loading', 'Idle', 'Active', 'Blocked'].includes(value)) throw Error('Unknown status');
     if (state.textContent === value) continue;
     state.textContent = value;
     state.className = value.toLowerCase();
@@ -38,6 +41,7 @@ async function refresh() {
     render(JSON.parse(result));
   } catch {
     if (tab?.status !== 'loading') {
+      idleNote.hidden = true;
       main.textContent = 'Open YouTube or reload the YouTube tab.';
       return;
     }

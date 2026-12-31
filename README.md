@@ -1,18 +1,19 @@
 # <img src="extension/icons/32.png" width="32" height="32" alt=""> Deleted YouTube downloads keep coming back?
 
-Offline Queue Helper is a Chrome extension for YouTube Premium. It stops deleted videos from reappearing when YouTube refreshes the Downloads list.
+Offline Queue Helper is a Chrome extension for YouTube Premium. It stops deleted videos from reappearing in Downloads, plays saved copies automatically and reduces CPU usage across tabs.
 
 ## Other fixes
 
-- **Offline playback.** YouTube automatically switches from streaming to the downloaded copy so you can keep watching when Wi-Fi drops.
-- **Resume playback.** You can pick up where you left off even after YouTube refreshes your downloads.
-- **CPU usage.** YouTube no longer checks every download each time it saves your place in a video.
-- **Download status.** Completed downloads no longer get stuck on “Pending”.
-- **Download order.** If a date is missing, YouTube sorts the video by when you added it to the download queue.
+- **Offline playback.** YouTube switches to the downloaded copy at your current position. If it’s unavailable, the extension skips repeated checks during buffering.
+- **Resume playback.** Refreshing Downloads preserves your place in each video.
+- **Fewer queue scans.** YouTube can save your place in one tab without rechecking every download in another.
+- **Faster cleanup.** YouTube checks for leftover audio and video files in batches.
+- **Download status.** Completed videos stuck on “Pending” show as downloaded.
+- **Download order.** Videos with missing dates use the date you queued them.
 
 ## How it works
 
-Chrome runs [`helper.js`](extension/helper.js) in the YouTube page. It uses YouTube’s player to switch to the downloaded copy and retry a stalled deletion once. It wraps YouTube’s database functions to block outdated writes and prevent unnecessary scans of all downloads.
+Chrome runs [`helper.js`](extension/helper.js) on YouTube. It uses the player to switch video sources and retry a stalled deletion once. It wraps YouTube’s database functions to block stale updates, reuse an unchanged queue and read media keys in batches.
 
 The extension recognizes YouTube’s functions by the operations they perform. If an update changes one of them, fixes that don’t depend on it can still run.
 
@@ -20,4 +21,4 @@ The extension recognizes YouTube’s functions by the operations they perform. I
 
 Download and unzip the repository. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder. Reload YouTube.
 
-Click the extension icon to see which fixes are active on the current tab.
+Click the extension icon to see which fixes are active in this tab. **Idle** means the tab hasn’t used that fix yet.

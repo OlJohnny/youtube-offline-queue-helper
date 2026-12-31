@@ -22,7 +22,7 @@ function setup(url = downloads) {
     loads = [],
     watchers = new Set();
   const fire = async name => {
-    hooks[name]?.({ target: video });
+    hooks[name]?.({ target: video, type: name });
     await new Promise(resolve => setImmediate(resolve));
   };
   const idKey = (entityId, entityType) => entityType + ':' + entityId;
@@ -94,6 +94,7 @@ function setup(url = downloads) {
   };
   const w = { _yt_player: g, addEventListener: (k, cb) => (hooks[k] = cb) };
   runInNewContext(helper, {
+    structuredClone,
     window: w,
     document: doc,
     CustomEvent,
@@ -302,6 +303,42 @@ test('watches only the active download', async () => {
   assert.equal(pending.timers.size, 0);
 });
 
+test('buffering does not retry unavailable downloads until their metadata changes', async () => {
+  for (const [type, field, invalid] of [
+    ['downloadStatusEntity', 'downloadState', 'DOWNLOAD_STATE_USER_DELETED'],
+    ['offlineVideoPolicy', 'expirationTimestamp', 999],
+    ['playbackData', 'playerResponseJson', 'bad'],
+  ]) {
+    const x = ready();
+    const original = x.state[type][field];
+    x.state[type][field] = invalid;
+    await x.fire('playing');
+    x.notify(type, 'other');
+    for (let i = 0; i < 100; i++) await x.fire(i % 2 ? 'waiting' : 'playing');
+    assert.equal(x.state.reads, 5);
+    assert.equal(x.loads.length, 0);
+    x.state[type][field] = original;
+    x.notify(type);
+    await x.fire('playing');
+    assert.equal(x.loads.length, 1);
+  }
+});
+
+test('missing media can recover without a metadata notification or background polling', async () => {
+  for (const event of ['offline', 'waiting']) {
+    const x = ready();
+    x.state.missing = true;
+    await x.fire('playing');
+    for (let i = 0; i < 100; i++) await x.fire('waiting');
+    x.state.missing = false;
+    if (event === 'waiting') await x.advance(30000);
+    assert.equal(x.timers.size, 0);
+    assert.equal(x.state.reads, 5);
+    await x.fire(event);
+    assert.equal(x.loads.length, 1);
+  }
+});
+
 test('cancels work on navigation', async () => {
   const stale = ready();
   const starting = stale.fire('playing');
@@ -385,7 +422,10 @@ test('the popup waits for player discovery without triggering it', async () => {
   x.doc.readyState = 'complete';
   assert.equal(status().resume, 'Loading');
   await x.fire('load');
-  assert.deepEqual(Object.values(status()), Array(6).fill('Active'));
+  const { cpu, cleanup, ...other } = status();
+  assert.equal(cpu, 'Idle');
+  assert.equal(cleanup, 'Blocked');
+  assert.deepEqual(Object.values(other), Array(5).fill('Active'));
   assert.equal(x.state.reads, 0);
   assert.equal(x.timers.size, 0);
   assert.equal(x.calls.length, 0);
@@ -404,6 +444,7 @@ test('a replacement player reports unsupported fixes only after inspection', asy
     playback: 'Blocked',
     resume: 'Blocked',
     cpu: 'Blocked',
+    cleanup: 'Blocked',
     pending: 'Blocked',
     order: 'Blocked',
   });
@@ -420,7 +461,25 @@ test('only fixes waiting for the store show Loading while the fallback learns it
   assert.equal(status().cpu, 'Loading');
   assert.equal(status().resume, 'Active');
   await x.g.transact(x.state.db, { mode: 'readonly' }, () => {});
-  assert.deepEqual(Object.values(status()), Array(6).fill('Active'));
+  assert.equal(status().cpu, 'Idle');
+  await runInNewContext('g.list(db, "transfer")', { g: x.g, db: x.state.db }, {
+    filename: '/s/player/test/offline.js',
+  });
+  const { cleanup, ...other } = status();
+  assert.equal(cleanup, 'Blocked');
+  assert.deepEqual(Object.values(other), Array(6).fill('Active'));
+});
+
+test('a queue without change notifications reports Blocked and leaves playback available', async () => {
+  const x = ready();
+  delete x.state.db.observe;
+  const status = statusReader(x);
+  await x.fire('load');
+  await runInNewContext('g.list(db, "transfer")', { g: x.g, db: x.state.db }, {
+    filename: '/s/player/test/offline.js',
+  });
+  assert.equal(status().cpu, 'Blocked');
+  assert.equal(status().playback, 'Active');
 });
 
 const entityKey = video => encodeURIComponent(btoa('\x12\x0b' + video + '\x20\x01\x28\x01'));
